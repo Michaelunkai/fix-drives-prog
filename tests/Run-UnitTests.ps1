@@ -104,6 +104,15 @@ It 'extracts restart arguments from a quoted command line' {
     Assert-Equal '"F:\study\Platforms\windows\autohotkey\mymainahk\current.ahk"' $restart.ArgumentList 'Restart arguments mismatch.'
 }
 
+It 'parses Sysinternals handle output' {
+    $sample = 'powershell.exe     pid: 12780  type: File            58: F:\Downloads\'
+    $handles = Convert-HandleOutput -Output $sample
+    Assert-Equal 1 @($handles).Count 'Handle output count mismatch.'
+    Assert-Equal 'powershell.exe' $handles[0].Name 'Handle process name mismatch.'
+    Assert-Equal 12780 $handles[0].Pid 'Handle PID mismatch.'
+    Assert-Equal 'F:\Downloads\' $handles[0].Path 'Handle path mismatch.'
+}
+
 It 'parses clean chkdsk output' {
     $summary = Convert-ChkdskOutputToSummary -Output 'Windows has scanned the file system and found no problems. No further action is required.' -ExitCode 0
     Assert-Equal 'Clean' $summary.Status 'Clean output should parse as Clean.'
@@ -132,6 +141,11 @@ It 'parses no-dismount blocked output as needs attention' {
     $summary = Convert-ChkdskOutputToSummary -Output 'Cannot lock current drive. Chkdsk cannot continue.' -ExitCode 1 -AutoAnswers @([pscustomobject]@{ Text = 'N'; Reason = 'dismount forbidden by request' })
     Assert-Equal 'NeedsAttention' $summary.Status 'Blocked output should need attention.'
     Assert-Equal $true $summary.DismountRefused 'Dismount refusal should be detected.'
+}
+
+It 'parses final clean verification output' {
+    $summary = Convert-ChkdskOutputToSummary -Output 'Windows has scanned the file system and found no problems. No further action is required.' -ExitCode 0
+    Assert-Equal 'Clean' $summary.Status 'Clean verification output should parse as Clean.'
 }
 
 if ($script:Failed -gt 0) {

@@ -41,10 +41,10 @@ Run the normal no-dismount scan and repair attempt:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\Invoke-FDriveRepair.ps1 -DriveLetter F
 ```
 
-If Windows reports that the volume is in use, rerun with reversible process release:
+By default, if Windows reports that the volume is in use, FixDrivesProg temporarily stops restartable processes that are running from the target drive or directly referencing scripts on it, retries once, then restarts them. Disable that behavior with:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\Invoke-FDriveRepair.ps1 -DriveLetter F -ReleaseDriveUsers
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Invoke-FDriveRepair.ps1 -DriveLetter F -NoReleaseDriveUsers
 ```
 
 Preview the exact plan without running repair:

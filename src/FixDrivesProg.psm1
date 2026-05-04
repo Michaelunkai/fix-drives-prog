@@ -287,6 +287,69 @@ function Start-ReleasedProcess {
     }
 }
 
+function Get-SysinternalsHandlePath {
+    [CmdletBinding()]
+    param()
+
+    $toolDirectory = Join-Path $env:TEMP 'SysinternalsHandle'
+    $handlePath = Join-Path $toolDirectory 'handle64.exe'
+
+    if (Test-Path -LiteralPath $handlePath) {
+        return $handlePath
+    }
+
+    New-Item -ItemType Directory -Path $toolDirectory -Force | Out-Null
+    $zipPath = Join-Path $toolDirectory 'Handle.zip'
+    Invoke-WebRequest -Uri 'https://download.sysinternals.com/files/Handle.zip' -OutFile $zipPath
+    Expand-Archive -LiteralPath $zipPath -DestinationPath $toolDirectory -Force
+    Unblock-File -LiteralPath $handlePath -ErrorAction SilentlyContinue
+
+    return $handlePath
+}
+
+function Convert-HandleOutput {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string] $Output
+    )
+
+    $items = [System.Collections.Generic.List[object]]::new()
+    $pattern = '^(?<Name>.+?)\s+pid:\s*(?<Pid>\d+)\s+type:\s*(?<Type>\S+)\s+(?<Handle>[0-9A-Fa-f]+):\s+(?<Path>.+)$'
+
+    foreach ($line in ([regex]::Split($Output, "(`r`n|`n|`r)+") | ForEach-Object { $_.Trim() })) {
+        if ($line -match $pattern) {
+            $items.Add([pscustomobject]@{
+                Name   = $Matches.Name.Trim()
+                Pid    = [int] $Matches.Pid
+                Type   = $Matches.Type.Trim()
+                Handle = $Matches.Handle.Trim()
+                Path   = $Matches.Path.Trim()
+            })
+        }
+    }
+
+    return @($items.ToArray())
+}
+
+function Get-DriveHandleReport {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string] $DriveLetter
+    )
+
+    $normalizedDrive = ConvertTo-NormalizedDriveLetter -DriveLetter $DriveLetter
+    $handlePath = Get-SysinternalsHandlePath
+    $output = & $handlePath -accepteula ("{0}:" -f $normalizedDrive) 2>&1 | Out-String
+
+    [pscustomobject]@{
+        ToolPath = $handlePath
+        Raw      = $output
+        Handles  = @(Convert-HandleOutput -Output $output)
+    }
+}
+
 function Get-AutoAnswerForBuffer {
     [CmdletBinding()]
     param(
@@ -563,7 +626,9 @@ function Invoke-DriveRepairApp {
 
         [switch] $FreeOrphanedChains,
 
-        [switch] $ReleaseDriveUsers
+        [switch] $ReleaseDriveUsers,
+
+        [switch] $NoReleaseDriveUsers
     )
 
     $normalizedDrive = ConvertTo-NormalizedDriveLetter -DriveLetter $DriveLetter
@@ -588,6 +653,15 @@ function Invoke-DriveRepairApp {
     Write-Host "Report json: $($paths.Json)"
     Write-Host "Dismount policy: forbidden; offline prompts will be answered N."
 
+    $shouldReleaseDriveUsers = $true
+    if ($NoReleaseDriveUsers) {
+        $shouldReleaseDriveUsers = $false
+    }
+    if ($ReleaseDriveUsers) {
+        $shouldReleaseDriveUsers = $true
+    }
+    Write-Host "Drive-user release policy: $(if ($shouldReleaseDriveUsers) { 'enabled by default for restartable F-backed processes' } else { 'disabled by caller' })"
+
     if ($WhatIfPlan) {
         $plan | ConvertTo-Json -Depth 6
         return
@@ -598,8 +672,12 @@ function Invoke-DriveRepairApp {
     $attemptResults = [System.Collections.Generic.List[object]]::new()
     $scanRun = $null
     $scanSummary = $null
+    $verificationRun = $null
+    $verificationSummary = $null
     $run = $null
     $summary = $null
+    $handleReport = $null
+    $handleReportError = $null
 
     try {
         Set-Location $env:TEMP
@@ -629,7 +707,7 @@ function Invoke-DriveRepairApp {
             ReleasedAny = $false
         })
 
-        if ($ReleaseDriveUsers -and $summary.DismountRefused) {
+        if ($shouldReleaseDriveUsers -and $summary.DismountRefused) {
             Write-Host ''
             Write-Host 'Volume is in use and no-dismount repair was blocked. Releasing restartable F-backed processes, then retrying once.'
             $releasedProcesses = @(Stop-DriveReferencingProcess -DriveLetter $normalizedDrive)
@@ -653,6 +731,32 @@ function Invoke-DriveRepairApp {
                 LogPath     = $retryLogPath
             })
         }
+
+        $verificationLogPath = $paths.Text -replace '\.log$', '-verify.log'
+        Write-Host ''
+        Write-Host 'Starting final no-dismount verification scan.'
+        $verificationRun = Invoke-StreamingProcess -FileName $plan.Tool -Arguments $plan.ScanArguments -LogPath $verificationLogPath
+        $verificationSummary = Convert-ChkdskOutputToSummary -Output $verificationRun.Output -ExitCode $verificationRun.ExitCode -AutoAnswers $verificationRun.AutoAnswers
+        $attemptResults.Add([pscustomobject]@{
+            Attempt     = 9
+            Kind        = 'FinalVerificationScan'
+            ExitCode    = $verificationRun.ExitCode
+            Summary     = $verificationSummary
+            ReleasedAny = $releasedProcesses.Count -gt 0
+            LogPath     = $verificationLogPath
+        })
+
+        if ($summary.DismountRefused) {
+            Write-Host ''
+            Write-Host 'Collecting remaining open handles on the target drive.'
+            try {
+                $handleReport = Get-DriveHandleReport -DriveLetter $normalizedDrive
+            }
+            catch {
+                $handleReportError = $_.Exception.Message
+                Write-Host "Handle collection failed: $handleReportError"
+            }
+        }
     }
     finally {
         if ($releasedProcesses.Count -gt 0) {
@@ -672,13 +776,17 @@ function Invoke-DriveRepairApp {
         After            = $after
         Plan             = $plan
         ScanSummary      = $scanSummary
+        VerificationSummary = $verificationSummary
         Summary          = $summary
         Attempts         = @($attemptResults.ToArray())
         ReleasedProcesses = @($releasedProcesses)
+        RemainingHandles = if ($null -ne $handleReport) { @($handleReport.Handles) } else { @() }
+        HandleReportError = $handleReportError
         LogPath          = $paths.Text
         JsonPath         = $paths.Json
         NoDismountKept   = ($plan.Arguments -notcontains '/x' -and $plan.Arguments -notcontains '/spotfix' -and $plan.Arguments -notcontains '/offlinescanandfix')
         OfflineRepairRun = $false
+        FixedAndVerified = ($null -ne $verificationSummary -and $verificationSummary.Status -eq 'Clean' -and -not $summary.DismountRefused)
     }
 
     $result | ConvertTo-Json -Depth 8 | Set-Content -Path $paths.Json -Encoding UTF8
@@ -689,6 +797,7 @@ function Invoke-DriveRepairApp {
     Write-Host "Before: $($before.HealthStatus) / $($before.OperationalStatus)"
     Write-Host "After:  $($after.HealthStatus) / $($after.OperationalStatus)"
     Write-Host "Exit code: $($summary.ExitCode)"
+    Write-Host "Fixed and verified: $($result.FixedAndVerified)"
 
     $foundSummaryLines = @()
     if ($null -ne $scanSummary) {
@@ -714,6 +823,22 @@ function Invoke-DriveRepairApp {
         Write-Host 'Fixed or changed lines reported by Windows: none detected in output.'
     }
 
+    if ($null -ne $verificationSummary) {
+        $verificationFoundLines = @($verificationSummary.FoundLines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        $verificationCleanLines = @($verificationSummary.CleanLines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($verificationFoundLines.Count -gt 0) {
+            Write-Host 'Final verification still found errors:'
+            $verificationFoundLines | ForEach-Object { Write-Host " - $_" }
+        }
+        elseif ($verificationCleanLines.Count -gt 0) {
+            Write-Host 'Final verification scan reported clean:'
+            $verificationCleanLines | ForEach-Object { Write-Host " - $_" }
+        }
+        else {
+            Write-Host "Final verification status: $($verificationSummary.Status)"
+        }
+    }
+
     if ($remainingSummaryLines.Count -gt 0) {
         Write-Host 'Remaining warnings or no-dismount limitations:'
         $remainingSummaryLines | ForEach-Object { Write-Host " - $_" }
@@ -727,10 +852,20 @@ function Invoke-DriveRepairApp {
         $autoAnswerSummaryLines | ForEach-Object { Write-Host " - $($_.Text): $($_.Reason)" }
     }
 
+    if ($null -ne $handleReport -and @($handleReport.Handles).Count -gt 0) {
+        Write-Host 'Remaining open handles keeping the drive in use:'
+        $handleReport.Handles |
+            Select-Object -First 30 |
+            ForEach-Object { Write-Host " - $($_.Name) [$($_.Pid)] $($_.Path)" }
+    }
+    elseif ($handleReportError) {
+        Write-Host "Remaining-handle report: failed to collect ($handleReportError)"
+    }
+
     Write-Host "Saved text log: $($paths.Text)"
     Write-Host "Saved JSON report: $($paths.Json)"
 
     return $result
 }
 
-Export-ModuleMember -Function ConvertTo-NormalizedDriveLetter, Test-RunningAsAdministrator, Get-VolumeSnapshot, Get-ChkdskRepairPlan, New-RepairReportPaths, Get-CurrentProcessAncestry, Get-RestartCommandFromProcessInfo, Get-DriveReferencingProcess, Stop-DriveReferencingProcess, Start-ReleasedProcess, Get-AutoAnswerForBuffer, Convert-ChkdskOutputToSummary, Invoke-StreamingProcess, Invoke-DriveRepairApp
+Export-ModuleMember -Function ConvertTo-NormalizedDriveLetter, Test-RunningAsAdministrator, Get-VolumeSnapshot, Get-ChkdskRepairPlan, New-RepairReportPaths, Get-CurrentProcessAncestry, Get-RestartCommandFromProcessInfo, Get-DriveReferencingProcess, Stop-DriveReferencingProcess, Start-ReleasedProcess, Get-SysinternalsHandlePath, Convert-HandleOutput, Get-DriveHandleReport, Get-AutoAnswerForBuffer, Convert-ChkdskOutputToSummary, Invoke-StreamingProcess, Invoke-DriveRepairApp
