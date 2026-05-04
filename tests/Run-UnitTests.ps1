@@ -80,6 +80,16 @@ It 'supports explicit fast orphan-chain freeing without changing dismount policy
     Assert-Equal $false $plan.AllowsDismount 'Fast plan still must forbid dismount.'
 }
 
+It 'C drive wrapper delegates to the shared runner with DriveLetter C' {
+    $wrapperPath = Join-Path $repoRoot 'Invoke-CDriveRepair.ps1'
+    Assert-True (Test-Path -LiteralPath $wrapperPath) 'C drive wrapper should exist.'
+    $wrapper = Get-Content -Raw -LiteralPath $wrapperPath
+    Assert-True ($wrapper -match 'Invoke-FDriveRepair\.ps1') 'C drive wrapper should reuse the shared runner.'
+    Assert-True ($wrapper -match "DriveLetter\s*=\s*'C'") 'C drive wrapper should target DriveLetter C.'
+    Assert-True ($wrapper -match "Enable-OnlineScanService -Name 'VSS'") 'C drive wrapper should enable VSS before scan.'
+    Assert-True ($wrapper -match "Enable-OnlineScanService -Name 'swprv'") 'C drive wrapper should enable swprv before scan.'
+}
+
 It 'auto-refuses dismount prompts' {
     $answered = @{}
     $answer = Get-AutoAnswerForBuffer -OutputBuffer 'Would you like to force a dismount on this volume? (Y/N)' -AlreadyAnswered $answered
@@ -123,6 +133,12 @@ It 'parses fixed chkdsk output' {
     $summary = Convert-ChkdskOutputToSummary -Output 'Windows has made corrections to the file system.' -ExitCode 0
     Assert-Equal 'Fixed' $summary.Status 'Fix output should parse as Fixed.'
     Assert-Equal 1 @($summary.FixedLines).Count 'Fixed line count mismatch.'
+}
+
+It 'does not treat zero recovered files as a fix' {
+    $summary = Convert-ChkdskOutputToSummary -Output "0 unindexed files recovered to lost and found.`r`nWindows has scanned the file system and found no problems.`r`nNo further action is required." -ExitCode 0
+    Assert-Equal 'Clean' $summary.Status 'Zero recovered files should not be reported as a fix.'
+    Assert-Equal 0 @($summary.FixedLines).Count 'Zero recovered files should not appear in fixed lines.'
 }
 
 It 'parses found corruption from read-only chkdsk output' {

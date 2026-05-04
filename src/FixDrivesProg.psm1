@@ -407,7 +407,6 @@ function Convert-ChkdskOutputToSummary {
         'Windows has made corrections',
         'correcting errors',
         'recovering',
-        'recovered',
         'deleted invalid',
         'convert lost chains',
         'freeing',
@@ -660,7 +659,7 @@ function Invoke-DriveRepairApp {
     if ($ReleaseDriveUsers) {
         $shouldReleaseDriveUsers = $true
     }
-    Write-Host "Drive-user release policy: $(if ($shouldReleaseDriveUsers) { 'enabled by default for restartable F-backed processes' } else { 'disabled by caller' })"
+    Write-Host "Drive-user release policy: $(if ($shouldReleaseDriveUsers) { "enabled by default for restartable $normalizedDrive`:-backed processes" } else { 'disabled by caller' })"
 
     if ($WhatIfPlan) {
         $plan | ConvertTo-Json -Depth 6
@@ -709,7 +708,7 @@ function Invoke-DriveRepairApp {
 
         if ($shouldReleaseDriveUsers -and $summary.DismountRefused) {
             Write-Host ''
-            Write-Host 'Volume is in use and no-dismount repair was blocked. Releasing restartable F-backed processes, then retrying once.'
+            Write-Host "Volume is in use and no-dismount repair was blocked. Releasing restartable $normalizedDrive`:-backed processes, then retrying once."
             $releasedProcesses = @(Stop-DriveReferencingProcess -DriveLetter $normalizedDrive)
             if ($releasedProcesses.Count -gt 0) {
                 Write-Host 'Temporarily stopped processes:'
@@ -732,19 +731,43 @@ function Invoke-DriveRepairApp {
             })
         }
 
-        $verificationLogPath = $paths.Text -replace '\.log$', '-verify.log'
-        Write-Host ''
-        Write-Host 'Starting final no-dismount verification scan.'
-        $verificationRun = Invoke-StreamingProcess -FileName $plan.Tool -Arguments $plan.ScanArguments -LogPath $verificationLogPath
-        $verificationSummary = Convert-ChkdskOutputToSummary -Output $verificationRun.Output -ExitCode $verificationRun.ExitCode -AutoAnswers $verificationRun.AutoAnswers
-        $attemptResults.Add([pscustomobject]@{
-            Attempt     = 9
-            Kind        = 'FinalVerificationScan'
-            ExitCode    = $verificationRun.ExitCode
-            Summary     = $verificationSummary
-            ReleasedAny = $releasedProcesses.Count -gt 0
-            LogPath     = $verificationLogPath
-        })
+        $ntfsOnlineScanSucceeded = (
+            $before.FileSystem.ToUpperInvariant() -eq 'NTFS' -and
+            $summary.ExitCode -eq 0 -and
+            @($summary.FoundLines).Count -eq 0 -and
+            @($summary.RemainingLines).Count -eq 0 -and
+            -not $summary.DismountRefused -and
+            -not $summary.OfflineRefused
+        )
+
+        if ($ntfsOnlineScanSucceeded) {
+            Write-Host ''
+            Write-Host 'NTFS online scan completed successfully; using that no-dismount scan as final verification.'
+            $verificationSummary = $summary
+            $attemptResults.Add([pscustomobject]@{
+                Attempt     = 9
+                Kind        = 'OnlineScanIsVerification'
+                ExitCode    = $summary.ExitCode
+                Summary     = $verificationSummary
+                ReleasedAny = $releasedProcesses.Count -gt 0
+                LogPath     = $paths.Text
+            })
+        }
+        else {
+            $verificationLogPath = $paths.Text -replace '\.log$', '-verify.log'
+            Write-Host ''
+            Write-Host 'Starting final no-dismount verification scan.'
+            $verificationRun = Invoke-StreamingProcess -FileName $plan.Tool -Arguments $plan.ScanArguments -LogPath $verificationLogPath
+            $verificationSummary = Convert-ChkdskOutputToSummary -Output $verificationRun.Output -ExitCode $verificationRun.ExitCode -AutoAnswers $verificationRun.AutoAnswers
+            $attemptResults.Add([pscustomobject]@{
+                Attempt     = 9
+                Kind        = 'FinalVerificationScan'
+                ExitCode    = $verificationRun.ExitCode
+                Summary     = $verificationSummary
+                ReleasedAny = $releasedProcesses.Count -gt 0
+                LogPath     = $verificationLogPath
+            })
+        }
 
         if ($summary.DismountRefused) {
             Write-Host ''
@@ -786,7 +809,15 @@ function Invoke-DriveRepairApp {
         JsonPath         = $paths.Json
         NoDismountKept   = ($plan.Arguments -notcontains '/x' -and $plan.Arguments -notcontains '/spotfix' -and $plan.Arguments -notcontains '/offlinescanandfix')
         OfflineRepairRun = $false
-        FixedAndVerified = ($null -ne $verificationSummary -and $verificationSummary.Status -eq 'Clean' -and -not $summary.DismountRefused)
+        FixedAndVerified = (
+            $null -ne $verificationSummary -and
+            $verificationSummary.ExitCode -eq 0 -and
+            @($verificationSummary.FoundLines).Count -eq 0 -and
+            @($verificationSummary.RemainingLines).Count -eq 0 -and
+            -not $verificationSummary.DismountRefused -and
+            -not $verificationSummary.OfflineRefused -and
+            -not $summary.DismountRefused
+        )
     }
 
     $result | ConvertTo-Json -Depth 8 | Set-Content -Path $paths.Json -Encoding UTF8

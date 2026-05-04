@@ -41,6 +41,14 @@ Run the normal no-dismount scan and repair attempt:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\Invoke-FDriveRepair.ps1 -DriveLetter F
 ```
 
+Run the same no-dismount workflow for the Windows `C:` drive:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Invoke-CDriveRepair.ps1
+```
+
+The C-drive wrapper enables and starts the Windows VSS services (`VSS` and `swprv`) when they are disabled, because NTFS online scan requires snapshot support.
+
 By default, if Windows reports that the volume is in use, FixDrivesProg temporarily stops restartable processes that are running from the target drive or directly referencing scripts on it, retries once, then restarts them. Disable that behavior with:
 
 ```powershell
@@ -85,6 +93,7 @@ There is no build step and no package restore step. This repo is plain PowerShel
 ```text
 .
 ├── Invoke-FDriveRepair.ps1      # CLI entry point
+├── Invoke-CDriveRepair.ps1      # C: wrapper entry point with VSS prerequisite repair
 ├── src/
 │   └── FixDrivesProg.psm1       # Core scan, repair, parser, and process-release logic
 ├── tests/
